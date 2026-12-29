@@ -35,12 +35,12 @@ function isAuthorizedAdmin(request: Request, url: URL, env: Env): boolean {
   const authHeader = request.headers.get("Authorization");
   if (authHeader?.startsWith("Bearer ")) {
     const token = authHeader.slice("Bearer ".length).trim();
-    if (constantTimeEqual(token, env.ADMIN_SETUP_SECRET)) {
+    if (constantTimeEqual(token, env.ADMIN_SETUP_SECRET.trim())) {
       return true;
     }
   }
   const querySecret = url.searchParams.get("secret");
-  if (querySecret && constantTimeEqual(querySecret, env.ADMIN_SETUP_SECRET)) {
+  if (querySecret && constantTimeEqual(querySecret.trim(), env.ADMIN_SETUP_SECRET.trim())) {
     return true;
   }
   return false;

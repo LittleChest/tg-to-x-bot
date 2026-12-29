@@ -98,7 +98,7 @@ export class XClient {
   private readonly sleepImpl: (ms: number) => Promise<void>;
 
   constructor(
-    fetchImpl: typeof fetch = fetch,
+    fetchImpl: typeof fetch = (input, init) => fetch(input, init),
     sleepImpl: (ms: number) => Promise<void> = defaultSleep,
   ) {
     this.fetchImpl = fetchImpl;

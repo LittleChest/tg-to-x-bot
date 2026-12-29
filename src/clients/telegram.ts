@@ -75,7 +75,7 @@ export class TelegramClient {
   private readonly apiBase: string;
   private readonly fileBase: string;
 
-  constructor(botToken: string, fetchImpl: typeof fetch = fetch) {
+  constructor(botToken: string, fetchImpl: typeof fetch = (input, init) => fetch(input, init)) {
     this.botToken = botToken;
     this.fetchImpl = fetchImpl;
     this.apiBase = `https://api.telegram.org/bot${this.botToken}`;
