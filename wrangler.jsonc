@@ -1,0 +1,30 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "tg-to-x-bot",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "BOT_COORDINATOR",
+        "class_name": "BotCoordinator"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["BotCoordinator"]
+    }
+  ],
+  "vars": {
+    "TELEGRAM_CHANNEL_ID": "",
+    "TELEGRAM_DISCUSSION_GROUP_ID": "",
+    "X_CLIENT_ID": "",
+    "X_REDIRECT_URI": ""
+  }
+}
