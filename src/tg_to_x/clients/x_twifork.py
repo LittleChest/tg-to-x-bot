@@ -20,6 +20,7 @@ from twikit.errors import (
 )
 
 from ..models import MediaKind
+from .twifork_patch import apply_twifork_importmap_patch
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ class TwiforkXClient:
         proxy: str | None = None,
         twikit_client: Any | None = None,
     ) -> None:
+        if twikit_client is None:
+            apply_twifork_importmap_patch()
         self._client = twikit_client or Client(
             language=language,
             proxy=proxy,
