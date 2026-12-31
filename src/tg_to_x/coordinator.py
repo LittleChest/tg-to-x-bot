@@ -17,7 +17,7 @@ from .core.filter import (
 from .core.footer import build_channel_footer_edit, compute_normalized_content_hash
 from .core.transformer import format_confirmation_message
 from .models import SupportedMediaItem
-from .storage import BotStorage
+from .storage import CloudflareD1Storage
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,7 @@ SINGLE_POST_DEBOUNCE_MS = 600
 MEDIA_GROUP_DEBOUNCE_MS = 1500
 MAX_MEDIA_GROUP_WAIT_MS = 4500
 ORPHAN_DISCUSSION_TIMEOUT_MS = 60_000
+PENDING_LINK_CLEANUP_INTERVAL_MS = 5 * 60 * 1000
 
 FORWARD_BUTTON_LABEL = "转发到 X"
 RESYNC_BUTTON_LABEL = "同步更新到 X（删旧重发）"
@@ -38,12 +39,13 @@ class BotCoordinator:
     """
     Coordinates Telegram channel posts, discussion-group auto-forwards, album aggregation,
     admin confirmation buttons, X publishing via twifork, and edit/resync lifecycle.
+    State is persisted in Cloudflare D1.
     """
 
     def __init__(
         self,
         *,
-        storage: BotStorage,
+        storage: CloudflareD1Storage,
         channel_id: int,
         discussion_group_id: int,
         telegram: TelegramClient,
@@ -56,21 +58,22 @@ class BotCoordinator:
         self._telegram = telegram
         self._x_client = x_client
         self._now_ms = now_ms_fn
+        self._last_cleanup_ms = 0
         self.timer_wake_event = asyncio.Event()
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
-    def recover_interrupted_jobs(self) -> int:
+    async def recover_interrupted_jobs(self) -> int:
         """Recovers any groups stuck in `forwarding` or `resyncing` after an unexpected restart."""
         now = self._now_ms()
-        cur1 = self._storage.execute(
+        c1 = await self._storage.execute(
             "UPDATE post_groups SET status = 'pending_confirm', updated_at = ? WHERE status = 'forwarding'",
             (now,),
         )
-        cur2 = self._storage.execute(
+        c2 = await self._storage.execute(
             "UPDATE post_groups SET status = 'forwarded', updated_at = ? WHERE status = 'resyncing'",
             (now,),
         )
-        recovered = (cur1.rowcount or 0) + (cur2.rowcount or 0)
+        recovered = c1 + c2
         if recovered:
             logger.warning("已恢复 %d 条因上次中断停留在进行中的任务状态", recovered)
         return recovered
@@ -92,27 +95,27 @@ class BotCoordinator:
             return f"mg:{media_group_id}"
         return f"msg:{msg['message_id']}"
 
-    def get_post_group(self, group_key: str) -> dict[str, Any] | None:
-        return self._storage.query_one(
+    async def get_post_group(self, group_key: str) -> dict[str, Any] | None:
+        return await self._storage.query_one(
             "SELECT * FROM post_groups WHERE group_key = ?",
             (group_key,),
         )
 
-    def _get_channel_item(self, channel_msg_id: int) -> dict[str, Any] | None:
-        return self._storage.query_one(
+    async def _get_channel_item(self, channel_msg_id: int) -> dict[str, Any] | None:
+        return await self._storage.query_one(
             "SELECT * FROM channel_items WHERE channel_msg_id = ?",
             (channel_msg_id,),
         )
 
-    def _get_group_messages(self, group_key: str) -> list[dict[str, Any]]:
-        rows = self._storage.query_all(
+    async def _get_group_messages(self, group_key: str) -> list[dict[str, Any]]:
+        rows = await self._storage.query_all(
             "SELECT message_json FROM channel_items WHERE group_key = ? ORDER BY channel_msg_id ASC",
             (group_key,),
         )
         return [json.loads(r["message_json"]) for r in rows]
 
-    def next_timer_at_ms(self) -> int | None:
-        row = self._storage.query_one(
+    async def next_timer_at_ms(self) -> int | None:
+        row = await self._storage.query_one(
             """
             SELECT MIN(ready_at) AS next_time
             FROM post_groups
@@ -151,7 +154,7 @@ class BotCoordinator:
         is_album = bool(msg.get("media_group_id"))
 
         # Check if discussion group auto-forward already arrived earlier
-        pending_row = self._storage.query_one(
+        pending_row = await self._storage.query_one(
             "SELECT discussion_msg_id FROM pending_discussion_links WHERE channel_msg_id = ?",
             (msg_id,),
         )
@@ -159,15 +162,15 @@ class BotCoordinator:
             int(pending_row["discussion_msg_id"]) if pending_row is not None else None
         )
         if pending_discussion_id is not None:
-            self._storage.execute(
+            await self._storage.execute(
                 "DELETE FROM pending_discussion_links WHERE channel_msg_id = ?",
                 (msg_id,),
             )
 
-        existing_group = self.get_post_group(group_key)
+        existing_group = await self.get_post_group(group_key)
         if existing_group is None:
             ready_at = now + (MEDIA_GROUP_DEBOUNCE_MS if is_album else SINGLE_POST_DEBOUNCE_MS)
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 INSERT INTO post_groups (
                     group_key, primary_channel_msg_id, caption_channel_msg_id,
@@ -198,7 +201,7 @@ class BotCoordinator:
             else:
                 next_ready_at = existing_group["ready_at"]
 
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 UPDATE post_groups
                 SET primary_channel_msg_id = ?,
@@ -210,7 +213,7 @@ class BotCoordinator:
                 (primary_channel_msg_id, primary_discussion_msg_id, next_ready_at, now, group_key),
             )
 
-        self._storage.execute(
+        await self._storage.execute(
             """
             INSERT INTO channel_items (
                 channel_msg_id, group_key, discussion_msg_id,
@@ -246,9 +249,9 @@ class BotCoordinator:
         channel_msg_id = int(origin["message_id"])
         discussion_msg_id = int(msg["message_id"])
 
-        existing_item = self._get_channel_item(channel_msg_id)
+        existing_item = await self._get_channel_item(channel_msg_id)
         if existing_item is None:
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 INSERT INTO pending_discussion_links (channel_msg_id, discussion_msg_id, created_at)
                 VALUES (?, ?, ?)
@@ -259,12 +262,12 @@ class BotCoordinator:
             )
             return
 
-        self._storage.execute(
+        await self._storage.execute(
             "UPDATE channel_items SET discussion_msg_id = ?, updated_at = ? WHERE channel_msg_id = ?",
             (discussion_msg_id, now, channel_msg_id),
         )
 
-        group = self.get_post_group(str(existing_item["group_key"]))
+        group = await self.get_post_group(str(existing_item["group_key"]))
         if group is None:
             return
 
@@ -279,7 +282,7 @@ class BotCoordinator:
         else:
             next_ready_at = ready_at
 
-        self._storage.execute(
+        await self._storage.execute(
             """
             UPDATE post_groups
             SET primary_discussion_msg_id = ?, ready_at = ?, updated_at = ?
@@ -294,13 +297,15 @@ class BotCoordinator:
     async def process_pending_timers(self) -> None:
         now = self._now_ms()
 
-        # Clean stale pending discussion links older than 5 minutes
-        self._storage.execute(
-            "DELETE FROM pending_discussion_links WHERE created_at < ?",
-            (now - 5 * 60 * 1000,),
-        )
+        # Periodically prune stale pending discussion links without extra writes on every wake
+        if now - self._last_cleanup_ms >= PENDING_LINK_CLEANUP_INTERVAL_MS:
+            await self._storage.execute(
+                "DELETE FROM pending_discussion_links WHERE created_at < ?",
+                (now - PENDING_LINK_CLEANUP_INTERVAL_MS,),
+            )
+            self._last_cleanup_ms = now
 
-        collecting_groups = self._storage.query_all(
+        collecting_groups = await self._storage.query_all(
             """
             SELECT * FROM post_groups
             WHERE status = 'collecting' AND ready_at IS NOT NULL AND ready_at <= ?
@@ -313,20 +318,20 @@ class BotCoordinator:
             group_key = str(group["group_key"])
             if group["primary_discussion_msg_id"] is None:
                 if now - int(group["created_at"]) >= ORPHAN_DISCUSSION_TIMEOUT_MS:
-                    self._storage.execute(
+                    await self._storage.execute(
                         "UPDATE post_groups SET status = 'skipped', ready_at = NULL, updated_at = ? WHERE group_key = ?",
                         (now, group_key),
                     )
                 else:
-                    self._storage.execute(
+                    await self._storage.execute(
                         "UPDATE post_groups SET ready_at = ?, updated_at = ? WHERE group_key = ?",
                         (now + 3000, now, group_key),
                     )
                 continue
 
-            messages = self._get_group_messages(group_key)
+            messages = await self._get_group_messages(group_key)
             if not messages:
-                self._storage.execute(
+                await self._storage.execute(
                     "UPDATE post_groups SET status = 'skipped', ready_at = NULL, updated_at = ? WHERE group_key = ?",
                     (now, group_key),
                 )
@@ -335,7 +340,7 @@ class BotCoordinator:
             evaluated = evaluate_post_group(messages, self._channel_id)
             if evaluated.skip:
                 logger.info("静默跳过频道消息组 %s (原因: %s)", group_key, evaluated.skip_reason)
-                self._storage.execute(
+                await self._storage.execute(
                     "UPDATE post_groups SET status = 'skipped', ready_at = NULL, updated_at = ? WHERE group_key = ?",
                     (now, group_key),
                 )
@@ -362,7 +367,7 @@ class BotCoordinator:
                 link_preview_options={"is_disabled": True},
             )
 
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 UPDATE post_groups
                 SET status = 'pending_confirm',
@@ -381,7 +386,11 @@ class BotCoordinator:
                     group_key,
                 ),
             )
-            logger.info("已在讨论组发送转发确认按钮: group=%s, button_msg_id=%s", group_key, sent["message_id"])
+            logger.info(
+                "已在讨论组发送转发确认按钮: group=%s, button_msg_id=%s",
+                group_key,
+                sent["message_id"],
+            )
 
     async def ingest_edited_channel_post(self, msg: dict[str, Any]) -> None:
         chat = msg.get("chat") or {}
@@ -389,22 +398,22 @@ class BotCoordinator:
             return
 
         msg_id = int(msg["message_id"])
-        item = self._get_channel_item(msg_id)
+        item = await self._get_channel_item(msg_id)
         if item is None:
             return
 
         now = self._now_ms()
-        self._storage.execute(
+        await self._storage.execute(
             "UPDATE channel_items SET message_json = ?, updated_at = ? WHERE channel_msg_id = ?",
             (json.dumps(msg, ensure_ascii=False), now, msg_id),
         )
 
         group_key = str(item["group_key"])
-        group = self.get_post_group(group_key)
+        group = await self.get_post_group(group_key)
         if group is None:
             return
 
-        messages = self._get_group_messages(group_key)
+        messages = await self._get_group_messages(group_key)
         status = str(group["status"])
 
         if status == "collecting":
@@ -417,13 +426,13 @@ class BotCoordinator:
                     await self._safe_delete_message(
                         self._discussion_group_id, int(group["button_msg_id"])
                     )
-                self._storage.execute(
+                await self._storage.execute(
                     "UPDATE post_groups SET status = 'skipped', button_msg_id = NULL, updated_at = ? WHERE group_key = ?",
                     (now, group_key),
                 )
                 return
 
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 UPDATE post_groups
                 SET caption_channel_msg_id = ?, reply_to_channel_msg_id = ?, updated_at = ?
@@ -469,7 +478,7 @@ class BotCoordinator:
             if evaluated.skip:
                 return
 
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 UPDATE post_groups
                 SET caption_channel_msg_id = ?, reply_to_channel_msg_id = ?, updated_at = ?
@@ -516,7 +525,7 @@ class BotCoordinator:
                     reply_markup=reply_markup,
                     link_preview_options={"is_disabled": True},
                 )
-                self._storage.execute(
+                await self._storage.execute(
                     "UPDATE post_groups SET resync_button_msg_id = ?, updated_at = ? WHERE group_key = ?",
                     (int(sent["message_id"]), now, group_key),
                 )
@@ -538,7 +547,6 @@ class BotCoordinator:
             await self._telegram.answer_callback_query(callback_query_id=cb_id, text="未知操作")
             return
 
-        # Ignore callbacks from other chats if present
         cb_msg = cb.get("message")
         if isinstance(cb_msg, dict) and isinstance(cb_msg.get("chat"), dict):
             if int(cb_msg["chat"].get("id", 0)) != self._discussion_group_id:
@@ -558,7 +566,7 @@ class BotCoordinator:
             )
             return
 
-        group = self.get_post_group(group_key)
+        group = await self.get_post_group(group_key)
         if group is None:
             await self._telegram.answer_callback_query(
                 callback_query_id=cb_id,
@@ -588,10 +596,17 @@ class BotCoordinator:
                 )
                 return
 
-            self._storage.execute(
-                "UPDATE post_groups SET status = 'forwarding', updated_at = ? WHERE group_key = ?",
+            # Atomic compare-and-swap in D1 to prevent concurrent double-clicks
+            changed = await self._storage.execute(
+                "UPDATE post_groups SET status = 'forwarding', updated_at = ? WHERE group_key = ? AND status = 'pending_confirm'",
                 (now, group_key),
             )
+            if changed == 0:
+                await self._telegram.answer_callback_query(
+                    callback_query_id=cb_id, text="正在转发中，请勿重复点击"
+                )
+                return
+
             await self._telegram.answer_callback_query(
                 callback_query_id=cb_id, text="正在转发至 X，请稍候…"
             )
@@ -609,10 +624,16 @@ class BotCoordinator:
                 )
                 return
 
-            self._storage.execute(
-                "UPDATE post_groups SET status = 'resyncing', updated_at = ? WHERE group_key = ?",
+            changed = await self._storage.execute(
+                "UPDATE post_groups SET status = 'resyncing', updated_at = ? WHERE group_key = ? AND status = 'forwarded'",
                 (now, group_key),
             )
+            if changed == 0:
+                await self._telegram.answer_callback_query(
+                    callback_query_id=cb_id, text="正在同步更新到 X，请勿重复点击"
+                )
+                return
+
             await self._telegram.answer_callback_query(
                 callback_query_id=cb_id, text="正在删旧重发至 X，请稍候…"
             )
@@ -634,13 +655,13 @@ class BotCoordinator:
             item.kind,
         )
 
-    def _resolve_parent_tweet_id(self, reply_to_channel_msg_id: int | None) -> str | None:
+    async def _resolve_parent_tweet_id(self, reply_to_channel_msg_id: int | None) -> str | None:
         if reply_to_channel_msg_id is None:
             return None
-        parent_item = self._get_channel_item(reply_to_channel_msg_id)
+        parent_item = await self._get_channel_item(reply_to_channel_msg_id)
         if parent_item is None:
             return None
-        parent_group = self.get_post_group(str(parent_item["group_key"]))
+        parent_group = await self.get_post_group(str(parent_item["group_key"]))
         if parent_group is None or not parent_group["x_post_ids_json"]:
             return None
         try:
@@ -654,7 +675,7 @@ class BotCoordinator:
         group_key: str,
         mode: Literal["fwd", "resync"],
     ) -> None:
-        group = self.get_post_group(group_key)
+        group = await self.get_post_group(group_key)
         if group is None:
             return
 
@@ -663,13 +684,17 @@ class BotCoordinator:
         active_button_msg_id = (
             int(group["resync_button_msg_id"])
             if is_resync and group["resync_button_msg_id"] is not None
-            else (int(group["button_msg_id"]) if not is_resync and group["button_msg_id"] is not None else None)
+            else (
+                int(group["button_msg_id"])
+                if not is_resync and group["button_msg_id"] is not None
+                else None
+            )
         )
         old_x_url = group["x_url"]
         created_tweet_ids: list[str] = []
 
         try:
-            messages = self._get_group_messages(group_key)
+            messages = await self._get_group_messages(group_key)
             evaluated = evaluate_post_group(messages, self._channel_id, old_x_url)
             if evaluated.skip or not evaluated.plan.segments:
                 raise RuntimeError("消息不包含可转发到 X 的内容")
@@ -696,7 +721,7 @@ class BotCoordinator:
                         await self._x_client.delete_tweet(str(old_id), ignore_not_found=True)
 
             # Step 3: Publish thread segments sequentially
-            reply_to_tweet_id = self._resolve_parent_tweet_id(
+            reply_to_tweet_id = await self._resolve_parent_tweet_id(
                 evaluated.reply_to_channel_message_id
             )
             resolved_username = self._x_client.username
@@ -723,7 +748,7 @@ class BotCoordinator:
             # Step 4: Persist forwarded state & hash BEFORE editing Telegram channel post
             # so the resulting edited_channel_post immediately hits the self-edit guard
             now = self._now_ms()
-            self._storage.execute(
+            await self._storage.execute(
                 """
                 UPDATE post_groups
                 SET status = 'forwarded',
@@ -775,7 +800,7 @@ class BotCoordinator:
                 except Exception:
                     logger.warning("回滚删除半成品推文 %s 失败", tweet_id)
 
-            self._storage.execute(
+            await self._storage.execute(
                 "UPDATE post_groups SET status = ?, updated_at = ? WHERE group_key = ?",
                 (revert_status, self._now_ms(), group_key),
             )

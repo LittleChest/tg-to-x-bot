@@ -12,6 +12,9 @@ class BotConfig:
     telegram_bot_token: str
     telegram_channel_id: int
     telegram_discussion_group_id: int
+    cloudflare_account_id: str
+    cloudflare_d1_database_id: str
+    cloudflare_api_token: str
     x_cookies_file: str | None = "cookies.json"
     x_auth_token: str | None = None
     x_ct0: str | None = None
@@ -19,7 +22,7 @@ class BotConfig:
     x_language: str = "en-US"
     x_proxy: str | None = None
     telegram_proxy: str | None = None
-    database_path: str = "data/bot.db"
+    cloudflare_proxy: str | None = None
     poll_timeout: int = 30
     log_level: str = "INFO"
 
@@ -50,12 +53,15 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
     telegram_channel_id = _require_int_env("TELEGRAM_CHANNEL_ID")
     telegram_discussion_group_id = _require_int_env("TELEGRAM_DISCUSSION_GROUP_ID")
 
+    cloudflare_account_id = _require_env("CLOUDFLARE_ACCOUNT_ID")
+    cloudflare_d1_database_id = _require_env("CLOUDFLARE_D1_DATABASE_ID")
+    cloudflare_api_token = _require_env("CLOUDFLARE_API_TOKEN")
+
     cookies_file = (os.getenv("X_COOKIES_FILE") or "").strip() or None
     x_auth_token = (os.getenv("X_AUTH_TOKEN") or "").strip() or None
     x_ct0 = (os.getenv("X_CT0") or "").strip() or None
 
     if cookies_file is None and x_auth_token is None:
-        # Default fallback path if user didn't explicitly unset it
         if Path("cookies.json").exists():
             cookies_file = "cookies.json"
         else:
@@ -73,6 +79,9 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
         telegram_bot_token=telegram_bot_token,
         telegram_channel_id=telegram_channel_id,
         telegram_discussion_group_id=telegram_discussion_group_id,
+        cloudflare_account_id=cloudflare_account_id,
+        cloudflare_d1_database_id=cloudflare_d1_database_id,
+        cloudflare_api_token=cloudflare_api_token,
         x_cookies_file=cookies_file,
         x_auth_token=x_auth_token,
         x_ct0=x_ct0,
@@ -80,7 +89,7 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
         x_language=(os.getenv("X_LANGUAGE") or "en-US").strip() or "en-US",
         x_proxy=(os.getenv("X_PROXY") or "").strip() or None,
         telegram_proxy=(os.getenv("TELEGRAM_PROXY") or "").strip() or None,
-        database_path=(os.getenv("DATABASE_PATH") or "data/bot.db").strip() or "data/bot.db",
+        cloudflare_proxy=(os.getenv("CLOUDFLARE_PROXY") or "").strip() or None,
         poll_timeout=poll_timeout,
         log_level=(os.getenv("LOG_LEVEL") or "INFO").strip().upper() or "INFO",
     )

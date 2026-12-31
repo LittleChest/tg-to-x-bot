@@ -5,13 +5,12 @@ import logging
 import signal
 import sys
 import time
-from typing import Any
 
 from .clients.telegram import TelegramApiError, TelegramClient
 from .clients.x_twifork import TwiforkXClient
 from .config import BotConfig, load_config
 from .coordinator import BotCoordinator
-from .storage import BotStorage
+from .storage import CloudflareD1Storage
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +31,12 @@ async def _timer_loop(coordinator: BotCoordinator, stop_event: asyncio.Event) ->
         except Exception:
             logger.exception("处理延迟聚合任务时发生错误")
 
-        next_at = coordinator.next_timer_at_ms()
+        try:
+            next_at = await coordinator.next_timer_at_ms()
+        except Exception:
+            logger.exception("查询下一次聚合触发时间失败，5 秒后重试")
+            next_at = int(time.time() * 1000) + 5000
+
         if next_at is None:
             wait_sec: float | None = None
         else:
@@ -57,12 +61,12 @@ async def _poll_loop(
     *,
     telegram: TelegramClient,
     coordinator: BotCoordinator,
-    storage: BotStorage,
+    storage: CloudflareD1Storage,
     poll_timeout: int,
     stop_event: asyncio.Event,
 ) -> None:
-    """Long-polls Telegram Bot API `getUpdates` and persists offset in SQLite."""
-    last_update_id = storage.get_last_update_id()
+    """Long-polls Telegram Bot API `getUpdates` and persists offset in Cloudflare D1."""
+    last_update_id = await storage.get_last_update_id()
     offset = last_update_id + 1 if last_update_id is not None else None
     backoff = 1.0
 
@@ -97,19 +101,35 @@ async def _poll_loop(
                 pass
             continue
 
-        for update in updates:
-            update_id = int(update["update_id"])
-            try:
-                await coordinator.handle_update(update)
-            except Exception:
-                logger.exception("处理 update_id=%s 时发生未捕获异常", update_id)
-            finally:
-                offset = update_id + 1
-                storage.set_last_update_id(update_id, int(time.time() * 1000))
+        if not updates:
+            continue
+
+        last_processed_id: int | None = None
+        try:
+            for update in updates:
+                update_id = int(update["update_id"])
+                try:
+                    await coordinator.handle_update(update)
+                except Exception:
+                    logger.exception("处理 update_id=%s 时发生未捕获异常", update_id)
+                finally:
+                    last_processed_id = update_id
+                    offset = update_id + 1
+        finally:
+            if last_processed_id is not None:
+                try:
+                    await storage.set_last_update_id(last_processed_id, int(time.time() * 1000))
+                except Exception:
+                    logger.exception("持久化 update_id=%s 到 Cloudflare D1 失败", last_processed_id)
 
 
 async def run_bot(config: BotConfig) -> None:
-    storage = BotStorage(config.database_path)
+    storage = CloudflareD1Storage(
+        account_id=config.cloudflare_account_id,
+        database_id=config.cloudflare_d1_database_id,
+        api_token=config.cloudflare_api_token,
+        proxy=config.cloudflare_proxy,
+    )
     telegram = TelegramClient(config.telegram_bot_token, proxy=config.telegram_proxy)
     x_client = TwiforkXClient(
         language=config.x_language,
@@ -118,13 +138,20 @@ async def run_bot(config: BotConfig) -> None:
     )
 
     try:
+        await storage.init_schema()
+        logger.info("Cloudflare D1 已连接并完成表结构初始化 (db=%s)", config.cloudflare_d1_database_id)
+
         x_client.load_auth(
             cookies_file=config.x_cookies_file,
             auth_token=config.x_auth_token,
             ct0=config.x_ct0,
         )
         username = await x_client.verify_session()
-        logger.info("X 会话校验成功 (username=%s, impersonate=%s)", username or "<unknown>", config.x_impersonate)
+        logger.info(
+            "X 会话校验成功 (username=%s, impersonate=%s)",
+            username or "<unknown>",
+            config.x_impersonate,
+        )
 
         me = await telegram.get_me()
         logger.info("Telegram Bot 已连接: @%s (id=%s)", me.get("username"), me.get("id"))
@@ -140,7 +167,7 @@ async def run_bot(config: BotConfig) -> None:
             telegram=telegram,
             x_client=x_client,
         )
-        coordinator.recover_interrupted_jobs()
+        await coordinator.recover_interrupted_jobs()
 
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -170,7 +197,7 @@ async def run_bot(config: BotConfig) -> None:
         await coordinator.wait_for_background_tasks(timeout=15.0)
     finally:
         await telegram.aclose()
-        storage.close()
+        await storage.aclose()
 
 
 def _configure_logging(level_name: str) -> None:
@@ -180,7 +207,7 @@ def _configure_logging(level_name: str) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
-    # Keep httpx from logging full Telegram bot token URLs at INFO level
+    # Keep httpx from logging full Telegram bot token / API URLs at INFO level
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
 

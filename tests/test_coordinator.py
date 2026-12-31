@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import json
-from dataclasses import dataclass
+import asyncio
 from typing import Any
 
-from tg_to_x.clients.telegram import DownloadedTelegramFile, TelegramApiError
+from d1_mock import FakeD1Server
+from tg_to_x.clients.telegram import DownloadedTelegramFile
 from tg_to_x.clients.x_twifork import CreatedTweet
 from tg_to_x.coordinator import BotCoordinator
 from tg_to_x.core.footer import FOOTER_LABEL
-from tg_to_x.storage import BotStorage
 
 CHANNEL_ID = -1001111111111
 DISCUSSION_ID = -1002222222222
@@ -95,7 +94,10 @@ class _FakeX:
     async def create_tweet(
         self, *, text: str = "", media_ids: list[str] | None = None, reply_to: str | None = None
     ) -> CreatedTweet:
-        if self.fail_on_tweet_index is not None and len(self.created_tweets) == self.fail_on_tweet_index:
+        if (
+            self.fail_on_tweet_index is not None
+            and len(self.created_tweets) == self.fail_on_tweet_index
+        ):
             raise RuntimeError("simulated X error")
         tid = str(self.next_tweet_id)
         self.next_tweet_id += 1
@@ -147,189 +149,203 @@ def _callback(cb_id: str, user_id: int, data: str) -> dict[str, Any]:
 
 async def test_full_forward_self_edit_guard_and_resync_flow():
     clock = _Clock()
-    storage = BotStorage(":memory:")
-    tg = _FakeTelegram()
-    x = _FakeX()
-    coord = BotCoordinator(
-        storage=storage,
-        channel_id=CHANNEL_ID,
-        discussion_group_id=DISCUSSION_ID,
-        telegram=tg,  # type: ignore[arg-type]
-        x_client=x,
-        now_ms_fn=clock,
-    )
+    d1_server = FakeD1Server()
+    storage, http = d1_server.make_storage()
+    try:
+        await storage.init_schema()
+        tg = _FakeTelegram()
+        x = _FakeX()
+        coord = BotCoordinator(
+            storage=storage,
+            channel_id=CHANNEL_ID,
+            discussion_group_id=DISCUSSION_ID,
+            telegram=tg,  # type: ignore[arg-type]
+            x_client=x,
+            now_ms_fn=clock,
+        )
 
-    # 1. Discussion auto-forward arrives BEFORE channel_post (out-of-order test)
-    await coord.handle_update({"message": _disc_auto_fwd(900, 10)})
-    await coord.handle_update({"channel_post": _channel_post(10, text="🔥测试消息，联系 @someone")})
+        # 1. Discussion auto-forward arrives BEFORE channel_post (out-of-order test)
+        await coord.handle_update({"message": _disc_auto_fwd(900, 10)})
+        await coord.handle_update({"channel_post": _channel_post(10, text="🔥测试消息，联系 @someone")})
 
-    clock.advance(1000)
-    await coord.process_pending_timers()
+        clock.advance(1000)
+        await coord.process_pending_timers()
 
-    assert len(tg.sent_messages) == 1
-    btn_msg = tg.sent_messages[0]
-    assert btn_msg["reply_parameters"]["message_id"] == 900
-    assert btn_msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "fwd:msg:10"
-    assert "⚠️" in btn_msg["text"]
+        assert len(tg.sent_messages) == 1
+        btn_msg = tg.sent_messages[0]
+        assert btn_msg["reply_parameters"]["message_id"] == 900
+        assert btn_msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "fwd:msg:10"
+        assert "⚠️" in btn_msg["text"]
 
-    # 2. Non-admin click rejected
-    await coord.handle_update({"callback_query": _callback("cb_non_admin", 9999, "fwd:msg:10")})
-    assert tg.answered_callbacks[-1]["show_alert"] is True
-    assert len(x.created_tweets) == 0
+        # 2. Non-admin click rejected
+        await coord.handle_update({"callback_query": _callback("cb_non_admin", 9999, "fwd:msg:10")})
+        assert tg.answered_callbacks[-1]["show_alert"] is True
+        assert len(x.created_tweets) == 0
 
-    # 3. Admin clicks forward
-    await coord.handle_update({"callback_query": _callback("cb_admin", 1001, "fwd:msg:10")})
-    await coord.wait_for_background_tasks()
+        # 3. Concurrent double-click by admin only publishes once (atomic CAS in D1)
+        await asyncio.gather(
+            coord.handle_update({"callback_query": _callback("cb_admin_1", 1001, "fwd:msg:10")}),
+            coord.handle_update({"callback_query": _callback("cb_admin_2", 1001, "fwd:msg:10")}),
+        )
+        await coord.wait_for_background_tasks()
 
-    assert len(x.created_tweets) == 1
-    assert x.created_tweets[0]["text"] == "🔥测试消息，联系 @ someone"
-    assert (DISCUSSION_ID, btn_msg["message_id"]) in tg.deleted_messages
+        assert len(x.created_tweets) == 1
+        assert x.created_tweets[0]["text"] == "🔥测试消息，联系 @ someone"
+        assert (DISCUSSION_ID, btn_msg["message_id"]) in tg.deleted_messages
 
-    # Channel message edited with bold link footer
-    assert len(tg.edited_texts) == 1
-    ch_edit = tg.edited_texts[0]
-    assert ch_edit["chat_id"] == CHANNEL_ID
-    assert ch_edit["message_id"] == 10
-    assert ch_edit["text"] == f"🔥测试消息，联系 @ someone".replace("@ someone", "@someone") + f"\n\n{FOOTER_LABEL}"
+        # Channel message edited with bold link footer
+        assert len(tg.edited_texts) == 1
+        ch_edit = tg.edited_texts[0]
+        assert ch_edit["chat_id"] == CHANNEL_ID
+        assert ch_edit["message_id"] == 10
+        assert ch_edit["text"] == f"🔥测试消息，联系 @someone\n\n{FOOTER_LABEL}"
 
-    # 4. Telegram sends edited_channel_post triggered by bot's own footer edit -> MUST BE IGNORED
-    await coord.handle_update(
-        {
-            "edited_channel_post": _channel_post(
-                10, text=ch_edit["text"], entities=ch_edit["entities"]
-            )
-        }
-    )
-    assert len(tg.sent_messages) == 1  # no resync prompt sent
+        # 4. Telegram sends edited_channel_post triggered by bot's own footer edit -> MUST BE IGNORED
+        await coord.handle_update(
+            {
+                "edited_channel_post": _channel_post(
+                    10, text=ch_edit["text"], entities=ch_edit["entities"]
+                )
+            }
+        )
+        assert len(tg.sent_messages) == 1
 
-    # 5. Human edits channel message -> sends resync button
-    await coord.handle_update(
-        {
-            "edited_channel_post": _channel_post(
-                10,
-                text=f"🔥修改后的正文\n\n{FOOTER_LABEL}",
-                entities=[
-                    {"type": "bold", "offset": 10, "length": 7},
-                    {
-                        "type": "text_link",
-                        "offset": 10,
-                        "length": 7,
-                        "url": "https://x.com/demo_x/status/100",
-                    },
-                ],
-            )
-        }
-    )
-    assert len(tg.sent_messages) == 2
-    resync_btn = tg.sent_messages[1]
-    assert resync_btn["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "resync:msg:10"
+        # 5. Human edits channel message -> sends resync button
+        await coord.handle_update(
+            {
+                "edited_channel_post": _channel_post(
+                    10,
+                    text=f"🔥修改后的正文\n\n{FOOTER_LABEL}",
+                    entities=[
+                        {"type": "bold", "offset": 10, "length": 7},
+                        {
+                            "type": "text_link",
+                            "offset": 10,
+                            "length": 7,
+                            "url": "https://x.com/demo_x/status/100",
+                        },
+                    ],
+                )
+            }
+        )
+        assert len(tg.sent_messages) == 2
+        resync_btn = tg.sent_messages[1]
+        assert resync_btn["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "resync:msg:10"
 
-    # 6. Admin clicks resync -> deletes old tweet 100, posts new tweet 101, deletes resync button, updates channel footer
-    await coord.handle_update({"callback_query": _callback("cb_resync", 1001, "resync:msg:10")})
-    await coord.wait_for_background_tasks()
+        # 6. Admin clicks resync -> deletes old tweet 100, posts new tweet 101, updates channel footer
+        await coord.handle_update({"callback_query": _callback("cb_resync", 1001, "resync:msg:10")})
+        await coord.wait_for_background_tasks()
 
-    assert x.deleted_tweets == ["100"]
-    assert x.created_tweets[-1]["text"] == "🔥修改后的正文"
-    assert (DISCUSSION_ID, resync_btn["message_id"]) in tg.deleted_messages
-    assert tg.edited_texts[-1]["entities"][-1]["url"] == "https://x.com/demo_x/status/101"
-
-    storage.close()
+        assert x.deleted_tweets == ["100"]
+        assert x.created_tweets[-1]["text"] == "🔥修改后的正文"
+        assert (DISCUSSION_ID, resync_btn["message_id"]) in tg.deleted_messages
+        assert tg.edited_texts[-1]["entities"][-1]["url"] == "https://x.com/demo_x/status/101"
+    finally:
+        await http.aclose()
+        d1_server.close()
 
 
 async def test_album_aggregation_and_same_channel_reply_linking():
     clock = _Clock()
-    storage = BotStorage(":memory:")
-    tg = _FakeTelegram()
-    x = _FakeX()
-    coord = BotCoordinator(
-        storage=storage,
-        channel_id=CHANNEL_ID,
-        discussion_group_id=DISCUSSION_ID,
-        telegram=tg,  # type: ignore[arg-type]
-        x_client=x,
-        now_ms_fn=clock,
-    )
+    d1_server = FakeD1Server()
+    storage, http = d1_server.make_storage()
+    try:
+        await storage.init_schema()
+        tg = _FakeTelegram()
+        x = _FakeX()
+        coord = BotCoordinator(
+            storage=storage,
+            channel_id=CHANNEL_ID,
+            discussion_group_id=DISCUSSION_ID,
+            telegram=tg,  # type: ignore[arg-type]
+            x_client=x,
+            now_ms_fn=clock,
+        )
 
-    # First post: 2-photo album
-    await coord.handle_update(
-        {
-            "channel_post": _channel_post(
-                20,
-                media_group_id="alb1",
-                caption="两张图",
-                photo=[{"file_id": "f1", "file_unique_id": "u1", "width": 100, "height": 100}],
-            )
-        }
-    )
-    await coord.handle_update(
-        {
-            "channel_post": _channel_post(
-                21,
-                media_group_id="alb1",
-                photo=[{"file_id": "f2", "file_unique_id": "u2", "width": 100, "height": 100}],
-            )
-        }
-    )
-    await coord.handle_update({"message": _disc_auto_fwd(920, 20)})
-    clock.advance(2000)
-    await coord.process_pending_timers()
+        await coord.handle_update(
+            {
+                "channel_post": _channel_post(
+                    20,
+                    media_group_id="alb1",
+                    caption="两张图",
+                    photo=[{"file_id": "f1", "file_unique_id": "u1", "width": 100, "height": 100}],
+                )
+            }
+        )
+        await coord.handle_update(
+            {
+                "channel_post": _channel_post(
+                    21,
+                    media_group_id="alb1",
+                    photo=[{"file_id": "f2", "file_unique_id": "u2", "width": 100, "height": 100}],
+                )
+            }
+        )
+        await coord.handle_update({"message": _disc_auto_fwd(920, 20)})
+        clock.advance(2000)
+        await coord.process_pending_timers()
 
-    assert len(tg.sent_messages) == 1
-    await coord.handle_update({"callback_query": _callback("cb1", 1001, "fwd:mg:alb1")})
-    await coord.wait_for_background_tasks()
+        assert len(tg.sent_messages) == 1
+        await coord.handle_update({"callback_query": _callback("cb1", 1001, "fwd:mg:alb1")})
+        await coord.wait_for_background_tasks()
 
-    assert len(x.uploaded_media) == 2
-    assert x.created_tweets[0]["media_ids"] == ["1", "2"]
-    assert len(tg.edited_captions) == 1
+        assert len(x.uploaded_media) == 2
+        assert x.created_tweets[0]["media_ids"] == ["1", "2"]
+        assert len(tg.edited_captions) == 1
 
-    # Second post replies to channel msg 20 -> X tweet replies to tweet 100
-    await coord.handle_update(
-        {
-            "channel_post": _channel_post(
-                22,
-                text="补充说明",
-                reply_to_message=_channel_post(20),
-            )
-        }
-    )
-    await coord.handle_update({"message": _disc_auto_fwd(922, 22)})
-    clock.advance(1000)
-    await coord.process_pending_timers()
-    await coord.handle_update({"callback_query": _callback("cb2", 1001, "fwd:msg:22")})
-    await coord.wait_for_background_tasks()
+        # Second post replies to channel msg 20 -> X tweet replies to tweet 100
+        await coord.handle_update(
+            {
+                "channel_post": _channel_post(
+                    22,
+                    text="补充说明",
+                    reply_to_message=_channel_post(20),
+                )
+            }
+        )
+        await coord.handle_update({"message": _disc_auto_fwd(922, 22)})
+        clock.advance(1000)
+        await coord.process_pending_timers()
+        await coord.handle_update({"callback_query": _callback("cb2", 1001, "fwd:msg:22")})
+        await coord.wait_for_background_tasks()
 
-    assert x.created_tweets[1]["reply_to"] == "100"
-    storage.close()
+        assert x.created_tweets[1]["reply_to"] == "100"
+    finally:
+        await http.aclose()
+        d1_server.close()
 
 
 async def test_partial_thread_failure_rolls_back_and_allows_retry():
     clock = _Clock()
-    storage = BotStorage(":memory:")
-    tg = _FakeTelegram()
-    x = _FakeX()
-    x.fail_on_tweet_index = 1  # fail on 2nd tweet of thread
-    coord = BotCoordinator(
-        storage=storage,
-        channel_id=CHANNEL_ID,
-        discussion_group_id=DISCUSSION_ID,
-        telegram=tg,  # type: ignore[arg-type]
-        x_client=x,
-        now_ms_fn=clock,
-    )
+    d1_server = FakeD1Server()
+    storage, http = d1_server.make_storage()
+    try:
+        await storage.init_schema()
+        tg = _FakeTelegram()
+        x = _FakeX()
+        x.fail_on_tweet_index = 1  # fail on 2nd tweet of thread
+        coord = BotCoordinator(
+            storage=storage,
+            channel_id=CHANNEL_ID,
+            discussion_group_id=DISCUSSION_ID,
+            telegram=tg,  # type: ignore[arg-type]
+            x_client=x,
+            now_ms_fn=clock,
+        )
 
-    long_text = "这是一条非常长的测试消息，会被自动拆成两条推文进行发送。" * 8
-    await coord.handle_update({"channel_post": _channel_post(30, text=long_text)})
-    await coord.handle_update({"message": _disc_auto_fwd(930, 30)})
-    clock.advance(1000)
-    await coord.process_pending_timers()
+        long_text = "这是一条非常长的测试消息，会被自动拆成两条推文进行发送。" * 8
+        await coord.handle_update({"channel_post": _channel_post(30, text=long_text)})
+        await coord.handle_update({"message": _disc_auto_fwd(930, 30)})
+        clock.advance(1000)
+        await coord.process_pending_timers()
 
-    await coord.handle_update({"callback_query": _callback("cb_fail", 1001, "fwd:msg:30")})
-    await coord.wait_for_background_tasks()
+        await coord.handle_update({"callback_query": _callback("cb_fail", 1001, "fwd:msg:30")})
+        await coord.wait_for_background_tasks()
 
-    # First tweet created (id 100) must be rolled back, status reverted to pending_confirm
-    assert x.deleted_tweets == ["100"]
-    group = coord.get_post_group("msg:30")
-    assert group is not None and group["status"] == "pending_confirm"
-    assert "失败" in tg.edited_texts[-1]["text"]
-
-    storage.close()
+        assert x.deleted_tweets == ["100"]
+        group = await coord.get_post_group("msg:30")
+        assert group is not None and group["status"] == "pending_confirm"
+        assert "失败" in tg.edited_texts[-1]["text"]
+    finally:
+        await http.aclose()
+        d1_server.close()
