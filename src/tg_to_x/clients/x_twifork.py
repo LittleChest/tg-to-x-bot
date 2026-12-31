@@ -52,7 +52,7 @@ class TwiforkXClient:
     def __init__(
         self,
         *,
-        language: str = "en-US",
+        language: str = "zh-CN",
         impersonate: str | None = "chrome124",
         proxy: str | None = None,
         twikit_client: Any | None = None,

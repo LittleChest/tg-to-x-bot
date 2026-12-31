@@ -19,7 +19,7 @@ class BotConfig:
     x_auth_token: str | None = None
     x_ct0: str | None = None
     x_impersonate: str = "chrome124"
-    x_language: str = "en-US"
+    x_language: str = "zh-CN"
     x_proxy: str | None = None
     telegram_proxy: str | None = None
     cloudflare_proxy: str | None = None
@@ -96,7 +96,7 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
         x_auth_token=x_auth_token,
         x_ct0=x_ct0,
         x_impersonate=(os.getenv("X_IMPERSONATE") or "chrome124").strip() or "chrome124",
-        x_language=(os.getenv("X_LANGUAGE") or "en-US").strip() or "en-US",
+        x_language=(os.getenv("X_LANGUAGE") or "zh-CN").strip() or "zh-CN",
         x_proxy=(os.getenv("X_PROXY") or "").strip() or None,
         telegram_proxy=(os.getenv("TELEGRAM_PROXY") or "").strip() or None,
         cloudflare_proxy=(os.getenv("CLOUDFLARE_PROXY") or "").strip() or None,
