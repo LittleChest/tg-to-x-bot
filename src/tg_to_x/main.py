@@ -135,6 +135,7 @@ async def run_bot(config: BotConfig) -> None:
     x_client = TwiforkXClient(
         language=config.x_language,
         impersonate=config.x_impersonate,
+        user_agent=config.x_user_agent,
         proxy=config.x_proxy,
     )
 

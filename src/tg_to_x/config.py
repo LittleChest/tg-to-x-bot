@@ -20,6 +20,7 @@ class BotConfig:
     x_ct0: str | None = None
     x_impersonate: str = "chrome124"
     x_language: str = "zh-CN"
+    x_user_agent: str | None = None
     x_proxy: str | None = None
     telegram_proxy: str | None = None
     cloudflare_proxy: str | None = None
@@ -64,11 +65,13 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
     x_ct0 = (os.getenv("X_CT0") or "").strip() or None
 
     if cookies_file is None and x_auth_token is None:
-        if Path("cookies.json").exists():
-            cookies_file = "cookies.json"
-        else:
+        for default_path in ("/etc/secrets/cookies.json", "cookies.json"):
+            if Path(default_path).exists():
+                cookies_file = default_path
+                break
+        if cookies_file is None:
             raise ValueError(
-                "必须配置 X 认证信息：请设置 X_COOKIES_FILE（如 cookies.json）或 X_AUTH_TOKEN"
+                "必须配置 X 认证信息：请设置 X_COOKIES_FILE（如 /etc/secrets/cookies.json）或 X_AUTH_TOKEN"
             )
 
     poll_timeout_raw = (os.getenv("POLL_TIMEOUT") or "30").strip()
@@ -97,6 +100,7 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
         x_ct0=x_ct0,
         x_impersonate=(os.getenv("X_IMPERSONATE") or "chrome124").strip() or "chrome124",
         x_language=(os.getenv("X_LANGUAGE") or "zh-CN").strip() or "zh-CN",
+        x_user_agent=(os.getenv("X_USER_AGENT") or "").strip() or None,
         x_proxy=(os.getenv("X_PROXY") or "").strip() or None,
         telegram_proxy=(os.getenv("TELEGRAM_PROXY") or "").strip() or None,
         cloudflare_proxy=(os.getenv("CLOUDFLARE_PROXY") or "").strip() or None,
