@@ -10,6 +10,7 @@ from .clients.telegram import TelegramApiError, TelegramClient
 from .clients.x_twifork import TwiforkXClient
 from .config import BotConfig, load_config
 from .coordinator import BotCoordinator
+from .health import start_health_server
 from .storage import CloudflareD1Storage
 
 logger = logging.getLogger(__name__)
@@ -137,7 +138,15 @@ async def run_bot(config: BotConfig) -> None:
         proxy=config.x_proxy,
     )
 
+    health_server: asyncio.AbstractServer | None = None
+
     try:
+        if config.health_port > 0:
+            health_server = await start_health_server(
+                host=config.health_host,
+                port=config.health_port,
+            )
+
         await storage.init_schema()
         logger.info("Cloudflare D1 已连接并完成表结构初始化 (db=%s)", config.cloudflare_d1_database_id)
 
@@ -196,6 +205,9 @@ async def run_bot(config: BotConfig) -> None:
         await asyncio.gather(poll_task, timer_task, return_exceptions=True)
         await coordinator.wait_for_background_tasks(timeout=15.0)
     finally:
+        if health_server is not None:
+            health_server.close()
+            await health_server.wait_closed()
         await telegram.aclose()
         await storage.aclose()
 

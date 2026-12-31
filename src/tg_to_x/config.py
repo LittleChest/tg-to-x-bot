@@ -23,6 +23,8 @@ class BotConfig:
     x_proxy: str | None = None
     telegram_proxy: str | None = None
     cloudflare_proxy: str | None = None
+    health_host: str = "0.0.0.0"
+    health_port: int = 10000
     poll_timeout: int = 30
     log_level: str = "INFO"
 
@@ -75,6 +77,14 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
     except ValueError as exc:
         raise ValueError(f"POLL_TIMEOUT 必须是整数，当前值: {poll_timeout_raw!r}") from exc
 
+    health_port_raw = (os.getenv("HEALTH_PORT") or os.getenv("PORT") or "10000").strip()
+    try:
+        health_port = int(health_port_raw)
+        if health_port < 0 or health_port > 65535:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError(f"HEALTH_PORT / PORT 必须是 0~65535 整数，当前值: {health_port_raw!r}") from exc
+
     return BotConfig(
         telegram_bot_token=telegram_bot_token,
         telegram_channel_id=telegram_channel_id,
@@ -90,6 +100,8 @@ def load_config(env_file: str | Path | None = None) -> BotConfig:
         x_proxy=(os.getenv("X_PROXY") or "").strip() or None,
         telegram_proxy=(os.getenv("TELEGRAM_PROXY") or "").strip() or None,
         cloudflare_proxy=(os.getenv("CLOUDFLARE_PROXY") or "").strip() or None,
+        health_host=(os.getenv("HEALTH_HOST") or "0.0.0.0").strip() or "0.0.0.0",
+        health_port=health_port,
         poll_timeout=poll_timeout,
         log_level=(os.getenv("LOG_LEVEL") or "INFO").strip().upper() or "INFO",
     )

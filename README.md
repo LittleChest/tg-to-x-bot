@@ -98,6 +98,7 @@ cp .env.example .env
 | --- | --- | --- |
 | `X_IMPERSONATE` | `chrome124` | `twifork` 浏览器 TLS 指纹伪装标识 |
 | `X_PROXY` / `TELEGRAM_PROXY` / `CLOUDFLARE_PROXY` | 空 | HTTP / SOCKS5 代理地址 |
+| `HEALTH_PORT` / `PORT` | `10000` | 健康检查 HTTP 监听端口（监听 `0.0.0.0`，任意路径/方法均返回 `200 ok`，设 `0` 可关闭） |
 | `POLL_TIMEOUT` | `30` | `getUpdates` 长轮询超时秒数 |
 
 ### 5. 启动机器人
